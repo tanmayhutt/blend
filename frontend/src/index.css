@@ -249,3 +249,6 @@
 .reveal-chapter .keep-actions { max-width: 34rem; margin-left: auto; margin-right: auto; align-items: center; }
 /* The counter renders an animated span plus a screen-reader span; both inherit the parent number style. */
 .signal-caption .count-up span, .keep-card .count-up span { font-size: inherit; color: inherit; }
+
+.reveal-refresh{display:inline-flex;align-items:center;gap:.45rem;min-height:2.5rem;padding:0 .95rem;border:1px solid #3d3d37;border-radius:999px;background:transparent;color:#f4f1e8;font:700 .78rem Manrope;cursor:pointer;transition:border-color .2s,color .2s}.reveal-refresh svg{width:.95rem;height:.95rem}.reveal-refresh:hover:not(:disabled){border-color:#d8ff6b;color:#d8ff6b}.reveal-refresh:focus-visible{outline:2px solid #d8ff6b;outline-offset:2px}.reveal-refresh:disabled{opacity:.65;cursor:progress}
+@media(max-width:640px){.reveal-refresh{width:2.5rem;padding:0;justify-content:center}.reveal-refresh span{display:none}}

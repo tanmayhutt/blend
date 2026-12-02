@@ -47,6 +47,13 @@ const copyText = async (text: string): Promise<boolean> => {
   }
 };
 
+/** Short, local description of when a side was last pulled from YouTube. */
+const syncedLabel = (value: string) => {
+  const date = new Date(/[zZ]|[+-]\d\d:?\d\d$/.test(value) ? value : `${value}Z`);
+  if (Number.isNaN(date.getTime())) return "updated earlier";
+  return `updated ${date.toLocaleString(undefined, { day: "numeric", month: "short", hour: "numeric", minute: "2-digit" })}`;
+};
+
 const showManualCopy = (text: string) => {
   toast("Copy this link", { description: text, duration: 12000 });
 };
@@ -140,6 +147,39 @@ const CompareFinalise = () => {
     const timer = window.setInterval(() => loadComparison(), 4000);
     return () => window.clearInterval(timer);
   }, [comparison, loadComparison]);
+
+  // After the reveal, check quietly for the other person refreshing their side.
+  const roomUpdatedAt = comparison?.status === "completed" ? comparison.updated_at || "" : null;
+  useEffect(() => {
+    if (roomUpdatedAt === null || !id) return;
+    const timer = window.setInterval(async () => {
+      if (document.visibilityState !== "visible") return;
+      try {
+        const response = await authClient.get<ComparisonResponse>(`/compare/run/${id}`);
+        if ((response.data.updated_at || "") !== roomUpdatedAt) setComparison(normalise(response.data));
+      } catch {
+        // A missed check is harmless. The next one will try again.
+      }
+    }, 30000);
+    return () => window.clearInterval(timer);
+  }, [id, roomUpdatedAt]);
+
+  const [syncingSide, setSyncingSide] = useState(false);
+  const refreshMySide = async () => {
+    if (!id || syncingSide) return;
+    setSyncingSide(true);
+    const pending = toast.loading("Refreshing your side", { description: "Pulling your latest YouTube picks. Large libraries can take a minute." });
+    try {
+      const response = await authClient.post<ComparisonResponse>(`/compare/refresh/${id}`);
+      setComparison(normalise(response.data));
+      toast.success("Your side is up to date", { id: pending, description: "The Blend was recalculated with your latest picks." });
+    } catch (requestError: unknown) {
+      const detail = (requestError as { response?: { data?: { detail?: string } } }).response?.data?.detail;
+      toast.error("Could not refresh", { id: pending, description: detail || "Try again in a moment." });
+    } finally {
+      setSyncingSide(false);
+    }
+  };
 
   const inviteUrl = comparison?.invite_url || inviteFromNavigation || (id ? `${window.location.origin}/compare/join/${id}` : "");
 
@@ -244,7 +284,12 @@ const CompareFinalise = () => {
 
   return (
     <div className="reveal-page">
-      <BlendHeader backTo="/dashboard" backLabel="Session maker" actions={<span className="reveal-count">{chapter + 1} / {chapters.length}</span>} quiet />
+      <BlendHeader backTo="/dashboard" backLabel="Session maker" actions={<>
+        <button type="button" className="reveal-refresh" onClick={refreshMySide} disabled={syncingSide} aria-label="Refresh my side with my latest YouTube picks" title={viewer?.last_synced_at ? `Your side: ${syncedLabel(viewer.last_synced_at)}` : undefined}>
+          <RefreshCw className={syncingSide ? "animate-spin" : ""} aria-hidden="true" /><span>{syncingSide ? "Refreshing" : "Refresh my side"}</span>
+        </button>
+        <span className="reveal-count">{chapter + 1} / {chapters.length}</span>
+      </>} quiet />
       <main className="reveal-shell">
         <nav className="reveal-rail" aria-label="Blend reveal chapters">
           <span className="reveal-progress" aria-hidden="true"><i style={{ width: `${((chapter + 1) / chapters.length) * 100}%` }} /></span>

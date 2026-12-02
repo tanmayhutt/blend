@@ -71,6 +71,7 @@ export interface ComparisonResponse {
   message?: string;
   invite_url?: string;
   expires_at?: string;
+  updated_at?: string;
   participants?: {
     viewer: ComparisonParticipant;
     other: ComparisonParticipant;

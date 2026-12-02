@@ -12,6 +12,7 @@ from google.auth.transport.requests import Request as GoogleAuthRequest
 from pymongo import MongoClient, ReturnDocument
 import asyncio
 import hashlib
+import ipaddress
 import os
 import requests
 import jwt as pyjwt
@@ -53,11 +54,41 @@ def _rate_limit_rule(request: Request):
         return "compare_run", 60 if request.method == "GET" else 20
     if segments == ["auth", "refresh"]:
         return "auth_refresh", 30
+    if len(segments) == 3 and segments[:2] == ["compare", "refresh"]:
+        return "compare_refresh", 6
     return None
+
+# Cloudflare's published edge ranges (https://www.cloudflare.com/ips/).
+CLOUDFLARE_NETWORKS = [ipaddress.ip_network(cidr) for cidr in (
+    "173.245.48.0/20", "103.21.244.0/22", "103.22.200.0/22", "103.31.4.0/22",
+    "141.101.64.0/18", "108.162.192.0/18", "190.93.240.0/20", "188.114.96.0/20",
+    "197.234.240.0/22", "198.41.128.0/17", "162.158.0.0/15", "104.16.0.0/13",
+    "104.24.0.0/14", "172.64.0.0/13", "131.0.72.0/22",
+    "2400:cb00::/32", "2606:4700::/32", "2803:f800::/32", "2405:b500::/32",
+    "2405:8100::/32", "2a06:98c0::/29", "2c0f:f248::/32",
+)]
+
+
+def _client_ip(request: Request) -> str:
+    """Return the visitor's IP. Behind Cloudflare every request arrives from an edge
+    address, so trust CF-Connecting-IP only when the direct peer is Cloudflare."""
+    peer = request.client.host if request.client else "unknown"
+    forwarded = request.headers.get("cf-connecting-ip")
+    if not forwarded:
+        return peer
+    try:
+        peer_addr = ipaddress.ip_address(peer)
+        ipaddress.ip_address(forwarded)
+    except ValueError:
+        return peer
+    if any(peer_addr in network for network in CLOUDFLARE_NETWORKS):
+        return forwarded
+    return peer
+
 
 class RateLimitMiddleware(BaseHTTPMiddleware):
     async def dispatch(self, request: Request, call_next):
-        client_ip = request.client.host if request.client else "unknown"
+        client_ip = _client_ip(request)
         rule = _rate_limit_rule(request)
 
         if rule:
@@ -1294,6 +1325,8 @@ async def get_comparison(comparison_id: str, refresh: bool = False, google_id: s
         user1_cached, user1_source = comparison['user1_data'], 'room_snapshot'
     if comparison.get('user2_data'):
         user2_cached, user2_source = comparison['user2_data'], 'room_snapshot'
+    user1_last_synced = comparison.get('user1_snapshot_at') or user1_last_synced
+    user2_last_synced = comparison.get('user2_snapshot_at') or user2_last_synced
 
     viewer_is_user1 = google_id == user1_id
     viewer = {
@@ -1315,6 +1348,7 @@ async def get_comparison(comparison_id: str, refresh: bool = False, google_id: s
         'role': 'host' if viewer_is_user1 else 'guest',
         'invite_url': f"{frontend}/compare/join/{comparison_id}" if viewer_is_user1 else None,
         'expires_at': comparison.get('expires_at'),
+        'updated_at': comparison.get('updated_at'),
         'participants': {'viewer': viewer, 'other': other},
         'meta': meta,
     }
@@ -1359,6 +1393,80 @@ async def get_comparison(comparison_id: str, refresh: bool = False, google_id: s
 @app.post("/compare/run/{comparison_id}")
 async def run_comparison(comparison_id: str, google_id: str = Depends(verify_token)):
     """Run the comparison between two users and return results (POST for backwards compatibility)."""
+    return await get_comparison(comparison_id, refresh=False, google_id=google_id)
+
+
+ROOM_REFRESH_COOLDOWN_SECONDS = 300
+SNAPSHOT_KEYS = ('subscriptions', 'subscription_genres', 'saved_videos', 'music_listened', 'video_genres', 'playlists')
+
+
+@app.post("/compare/refresh/{comparison_id}")
+async def refresh_room_side(comparison_id: str, google_id: str = Depends(verify_token)):
+    """Replace the viewer's own side of a room with fresh YouTube data and rerun the match.
+    The other person's side is never touched: only they can refresh it."""
+    comparison = comparisons.find_one({'_id': comparison_id})
+    if not comparison:
+        raise HTTPException(status_code=404, detail="This Blend has expired.")
+
+    if google_id == comparison.get('user1_id'):
+        side = 'user1'
+    elif google_id == comparison.get('user2_id'):
+        side = 'user2'
+    else:
+        raise HTTPException(status_code=403, detail="You are not authorized to view this comparison")
+
+    if comparison.get('status') not in ('ready', 'completed'):
+        raise HTTPException(status_code=409, detail="Refresh becomes available once both sides have joined.")
+    expires_at = comparison.get('expires_at')
+    if not expires_at or expires_at <= datetime.utcnow():
+        raise HTTPException(status_code=404, detail="This Blend has expired.")
+
+    last_refresh = comparison.get(f'{side}_snapshot_at')
+    if last_refresh:
+        wait = ROOM_REFRESH_COOLDOWN_SECONDS - (datetime.utcnow() - last_refresh).total_seconds()
+        if wait > 0:
+            minutes = max(1, int(wait // 60) + (1 if wait % 60 else 0))
+            raise HTTPException(
+                status_code=429,
+                detail=f"Your side was just refreshed. Try again in {minutes} minute{'s' if minutes != 1 else ''}.",
+                headers={"Retry-After": str(int(wait) + 1)},
+            )
+
+    if not users.find_one({'google_id': google_id, 'token_json': {'$exists': True}}, {'_id': 1}):
+        raise HTTPException(status_code=409, detail="Reconnect Google in Settings to refresh your side.")
+
+    try:
+        synced = await sync_user_data(google_id=google_id)
+    except HTTPException as error:
+        if error.status_code == 401:
+            # Google access was revoked or expired. That is not a Blend session problem.
+            raise HTTPException(status_code=409, detail="Reconnect Google in Settings to refresh your side.")
+        raise
+    if synced.get('warning'):
+        # Quota or YouTube errors fell back to the stored snapshot. Keep the room as it was.
+        raise HTTPException(status_code=503, detail="YouTube did not respond. Your side was not changed, try again later.")
+
+    fresh = {key: synced.get(key, []) for key in SNAPSHOT_KEYS}
+    other_data = comparison.get('user2_data' if side == 'user1' else 'user1_data')
+    if not other_data:
+        raise HTTPException(status_code=400, detail="Missing user data for comparison")
+
+    user1_data, user2_data = (fresh, other_data) if side == 'user1' else (other_data, fresh)
+    results = compare_interests_logic(user1_data, user2_data)
+    now = datetime.utcnow()
+    updated = comparisons.update_one(
+        {'_id': comparison_id, 'expires_at': {'$gt': now}},
+        {'$set': {
+            f'{side}_data': fresh,
+            f'{side}_snapshot_at': now,
+            'results': results,
+            'status': 'completed',
+            'updated_at': now,
+        }},
+    )
+    if updated.matched_count == 0:
+        raise HTTPException(status_code=404, detail="This Blend has expired.")
+
     return await get_comparison(comparison_id, refresh=False, google_id=google_id)
 
 
